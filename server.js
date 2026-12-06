@@ -1,129 +1,163 @@
-const express = require("express");
-const crypto = require("crypto");
+import crypto from "crypto";
+import cors from "cors";
+import express from "express";
+import pg from "pg";
+
+const { Pool } = pg;
 
 const app = express();
-app.use(express.json());
+const PORT = process.env.PORT || 3000;
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+const DATABASE_URL = process.env.DATABASE_URL;
 
-// Cambia "*" por el dominio donde alojes tu app cuando pases a producción
-app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Content-Type, x-webhook-secret");
-  if (req.method === "OPTIONS") return res.sendStatus(200);
-  next();
-});
-
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "cambia_este_secreto";
-const MAX_ACTIVATIONS = Number(process.env.MAX_ACTIVATIONS || 2);
-
-// En producción, guarda esto en una base de datos persistente (Supabase, Postgres, SQLite, etc.)
-const licenses = new Map();
-
-function createKey() {
-  const chunk = () => crypto.randomBytes(2).toString("hex").toUpperCase();
-  return `DCA-${chunk()}-${chunk()}-${chunk()}`;
+if (!DATABASE_URL) {
+  console.error("Falta la variable de entorno DATABASE_URL");
+  process.exit(1);
 }
 
-// Endpoint de salud para verificar que el servidor está vivo
-app.get("/health", (req, res) => {
-  res.json({ ok: true });
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
 });
 
-// 1) Webhook de compra: genera y registra la licencia
-app.post("/api/webhooks/purchase", (req, res) => {
+app.use(cors());
+app.use(express.json());
+
+function generateLicenseKey() {
+  const bytes = crypto.randomBytes(6).toString("hex").toUpperCase();
+  return `DCA-${bytes.slice(0, 4)}-${bytes.slice(4, 8)}-${bytes.slice(8, 12)}`;
+}
+
+app.get("/health", async (_req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.json({ ok: true, database: "connected" });
+  } catch (err) {
+    console.error("Error de conexión a PostgreSQL:", err);
+    res.status(500).json({ ok: false, database: "error" });
+  }
+});
+
+// Generar o recuperar licencia desde webhook / compra aprobada
+app.post("/api/webhooks/purchase", async (req, res) => {
   const secret = req.headers["x-webhook-secret"];
-  if (secret !== WEBHOOK_SECRET) {
-    return res.status(401).json({ valid: false, status: "invalid", reason: "Firma inválida" });
+  if (!WEBHOOK_SECRET || secret !== WEBHOOK_SECRET) {
+    return res.status(401).json({ error: "No autorizado" });
   }
 
-  const body = req.body || {};
-  const orderId = String(body.orderId || body.id || body.order_id || "").trim();
-  const buyerEmail = body.buyerEmail || body.email || body.customer_email || null;
-  const status = String(body.status || body.payment_status || "paid").toLowerCase();
-
-  if (!["paid", "completed", "approved", "succeeded"].includes(status)) {
-    return res.status(200).json({ ignored: true, reason: "Compra no aprobada" });
+  const { orderId, status = "approved", maxDevices = 2 } = req.body || {};
+  if (!orderId || typeof orderId !== "string") {
+    return res.status(400).json({ error: "orderId es requerido" });
   }
 
-  if (!orderId) {
-    return res.status(400).json({ error: "Falta orderId" });
+  if (String(status).toLowerCase() !== "approved") {
+    return res.status(200).json({ ignored: true, reason: "Estado no aprobado" });
   }
 
-  // Evita generar dos licencias distintas si el webhook se reenvía
-  for (const existing of licenses.values()) {
-    if (existing.orderId === orderId) {
-      return res.status(200).json({ licenseKey: existing.key, duplicate: true });
-    }
-  }
+  const cleanOrderId = orderId.trim();
 
-  const key = createKey();
-  const record = {
-    key,
-    orderId,
-    buyerEmail,
-    status: "active", // active | revoked | expired
-    expiresAt: null, // opcional: timestamp en ms si quieres licencias con vencimiento
-    activations: 0,
-    maxActivations: MAX_ACTIVATIONS,
-    devices: [],
-    createdAt: new Date().toISOString(),
-  };
+  try {
+    const existing = await pool.query(
+      "SELECT license_key, order_id, status, max_devices, created_at FROM public.licenses WHERE order_id = $1",
+      [cleanOrderId]
+    );
 
-  licenses.set(key, record);
-
-  // Aquí puedes enviar `key` por correo o mostrarla en tu flujo post-compra
-  return res.status(201).json({
-    licenseKey: key,
-    orderId,
-    maxActivations: MAX_ACTIVATIONS,
-  });
-});
-
-// 2) Activación/validación desde el frontend
-app.post("/api/license/activate", (req, res) => {
-  const { licenseKey, deviceId } = req.body || {};
-
-  if (!licenseKey || typeof licenseKey !== "string") {
-    return res.status(400).json({ valid: false, status: "invalid", reason: "Clave requerida" });
-  }
-
-  const normalizedKey = licenseKey.trim().toUpperCase();
-  const record = licenses.get(normalizedKey);
-
-  if (!record) {
-    return res.status(404).json({ valid: false, status: "invalid", reason: "Llave inválida" });
-  }
-
-  if (record.status === "revoked") {
-    return res.status(403).json({ valid: false, status: "revoked", reason: "Licencia revocada" });
-  }
-
-  if (record.status === "expired" || (record.expiresAt && Date.now() > record.expiresAt)) {
-    record.status = "expired";
-    return res.status(403).json({ valid: false, status: "expired", reason: "Licencia expirada" });
-  }
-
-  const clientId = String(deviceId || "default-device").trim();
-  const alreadyRegistered = record.devices.includes(clientId);
-
-  if (!alreadyRegistered) {
-    if (record.activations >= record.maxActivations) {
-      return res.status(403).json({
-        valid: false,
-        status: "activation_limit",
-        reason: "Límite de activaciones alcanzado",
+    if (existing.rows.length > 0) {
+      const row = existing.rows[0];
+      return res.json({
+        ok: true,
+        alreadyExists: true,
+        licenseKey: row.license_key,
+        orderId: row.order_id,
+        status: row.status,
       });
     }
-    record.activations += 1;
-    record.devices.push(clientId);
+
+    const newKey = generateLicenseKey();
+    const inserted = await pool.query(
+      `INSERT INTO public.licenses (license_key, order_id, status, device_ids, max_devices)
+       VALUES ($1, $2, 'active', '[]'::jsonb, $3)
+       RETURNING license_key, order_id, status, max_devices, created_at`,
+      [newKey, cleanOrderId, Number(maxDevices) || 2]
+    );
+
+    const row = inserted.rows[0];
+    return res.status(201).json({
+      ok: true,
+      alreadyExists: false,
+      licenseKey: row.license_key,
+      orderId: row.order_id,
+      status: row.status,
+    });
+  } catch (err) {
+    console.error("Error al guardar licencia en Supabase:", err);
+    return res.status(500).json({ error: "Error interno al generar licencia" });
+  }
+});
+
+// Validar y activar licencia desde el frontend
+app.post("/api/license/activate", async (req, res) => {
+  const { licenseKey, deviceId } = req.body || {};
+  if (!licenseKey || typeof licenseKey !== "string") {
+    return res.status(400).json({ valid: false, status: "invalid", reason: "Llave requerida" });
   }
 
-  return res.json({
-    valid: true,
-    status: "active",
-    activationsUsed: record.activations,
-    maxActivations: record.maxActivations,
-  });
+  const cleanKey = licenseKey.trim().toUpperCase();
+  const cleanDevice = typeof deviceId === "string" && deviceId.trim() ? deviceId.trim() : "default-device";
+
+  try {
+    const result = await pool.query(
+      `SELECT id, license_key, status, device_ids, max_devices
+       FROM public.licenses
+       WHERE license_key = $1`,
+      [cleanKey]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ valid: false, status: "invalid", reason: "Llave no encontrada" });
+    }
+
+    const row = result.rows[0];
+    if (row.status === "revoked") {
+      return res.status(403).json({ valid: false, status: "revoked", reason: "Licencia revocada" });
+    }
+    if (row.status === "expired") {
+      return res.status(403).json({ valid: false, status: "expired", reason: "Licencia expirada" });
+    }
+
+    const devices = Array.isArray(row.device_ids) ? row.device_ids : [];
+    const maxDevices = Number(row.max_devices) || 2;
+
+    if (!devices.includes(cleanDevice)) {
+      if (devices.length >= maxDevices) {
+        return res.status(403).json({
+          valid: false,
+          status: "activation_limit",
+          reason: "Límite de activaciones alcanzado",
+        });
+      }
+      devices.push(cleanDevice);
+      await pool.query(
+        "UPDATE public.licenses SET device_ids = $1::jsonb WHERE id = $2",
+        [JSON.stringify(devices), row.id]
+      );
+    }
+
+    return res.json({
+      valid: true,
+      status: "active",
+      activationsUsed: devices.length,
+      maxDevices,
+    });
+  } catch (err) {
+    console.error("Error al validar licencia:", err);
+    return res.status(500).json({ valid: false, status: "network_error", reason: "Error de base de datos" });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Servidor de licencias escuchando en el puerto ${PORT}`);
+});
 });
 
 const PORT = process.env.PORT || 3000;
