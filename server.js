@@ -1,9 +1,7 @@
-import crypto from "crypto";
-import cors from "cors";
-import express from "express";
-import pg from "pg";
-
-const { Pool } = pg;
+const crypto = require("crypto");
+const cors = require("cors");
+const express = require("express");
+const { Pool } = require("pg");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -38,7 +36,6 @@ app.get("/health", async (_req, res) => {
   }
 });
 
-// Generar o recuperar licencia desde webhook / compra aprobada
 app.post("/api/webhooks/purchase", async (req, res) => {
   const secret = req.headers["x-webhook-secret"];
   if (!WEBHOOK_SECRET || secret !== WEBHOOK_SECRET) {
@@ -95,7 +92,6 @@ app.post("/api/webhooks/purchase", async (req, res) => {
   }
 });
 
-// Validar y activar licencia desde el frontend
 app.post("/api/license/activate", async (req, res) => {
   const { licenseKey, deviceId } = req.body || {};
   if (!licenseKey || typeof licenseKey !== "string") {
@@ -157,10 +153,4 @@ app.post("/api/license/activate", async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Servidor de licencias escuchando en el puerto ${PORT}`);
-});
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Servidor de licencias activo en http://localhost:${PORT}`);
 });
